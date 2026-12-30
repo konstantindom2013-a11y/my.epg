@@ -1,0 +1,74 @@
+name: Daily EPG Update
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Eigenes Repository laden
+        uses: actions/checkout@v4
+
+      - name: Node.js einrichten
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: iptv-org/epg herunterladen
+        run: |
+          git clone --depth 1 https://github.com epg-tool
+          cd epg-tool
+          npm install
+
+      - name: Passende EPG-Quellen aus channels.txt filtern
+        run: |
+          python3 - << 'EOF'
+          import glob, re, xml.etree.ElementTree as ET
+
+          def clean(s):
+              s = s.lower()
+              s = re.sub(r'\b(hd|fhd|uhd|4k|sd|50|60fps)\b', '', s)
+              s = re.sub(r'\[.*?\]|\(.*?\)', '', s)
+              return re.sub(r'[^a-zа-яё0-9]+', '', s)
+
+          with open("channels.txt", "r", encoding="utf-8", errors="ignore") as f:
+              wanted_raw = [line.strip() for line in f if line.strip()]
+
+          wanted_map = {clean(name): name for name in wanted_raw if clean(name)}
+          matched = {}
+
+          for xml_file in glob.glob("epg-tool/sites/*/*.channels.xml"):
+              try:
+                  tree = ET.parse(xml_file)
+                  for ch in tree.getroot().findall("channel"):
+                      cname = clean(ch.text or "")
+                      if cname in wanted_map and cname not in matched:
+                          ch.text = wanted_map[cname]
+                          matched[cname] = ch
+              except Exception:
+                  pass
+
+          root = ET.Element("channels")
+          for ch in matched.values():
+              root.append(ch)
+
+          ET.ElementTree(root).write("channels.xml", encoding="utf-8", xml_declaration=True)
+          print(f"{len(matched)} offizielle EPG-Quellen gefunden!")
+          EOF
+
+      - name: EPG-Daten sammeln (epg.xml.gz)
+        run: |
+          cd epg-tool
+          npm run grab --- --channels=../channels.xml --output=../epg.xml --days=3 --gzip --maxConnections=5
+
+      - name: Fertige epg.xml.gz und channels.xml speichern
+        run: |
+          rm -rf epg-tool
+          git config user.name "GitHub Action"
+          git config user.email "action@github.com"
+          git add epg.xml.gz channels.xml
+          git commit -m "Update EPG" || exit 0
+          git push
